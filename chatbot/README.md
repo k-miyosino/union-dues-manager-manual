@@ -27,6 +27,7 @@
 | 案内文 | `src/guide.ts` | 答え方の決まり。章の一覧は、マニュアルの `toc.yml` と見出しから自動で作る |
 | D1（`union-dues-manual-chat`） | Cloudflare | 日ごとの利用回数と、設定（オン・オフ、回数の上限）を置く |
 | Claude API | Anthropic | 答えを作る。モデルは `claude-haiku-5-5` |
+| 改善要望（`POST /feedback`） | `src/feedback.ts` | アプリの「改善要望を送る」を D1 の `feedback` に保存し、GitHub Issue を作る（次の「改善要望（/feedback）」） |
 
 - **答える範囲**: このマニュアル（共通・運用マニュアル・システム管理マニュアル）の本文だけです。画面の写真は読めません
 - **アプリのデータは見えません**: 組合員、口座、請求、入金などのデータは、Worker にも Anthropic にも送りません。送るのは利用者が入力した質問の文章だけです
@@ -34,6 +35,18 @@
 - **回数の上限**: PC ごとの1日の上限と、全体の1日の上限があります。日本時間の 0 時に戻ります。答えられなかった分は数えません
 - **保存するもの**: 回数と設定だけです。質問と答えは保存しません。回数は、アプリが作るランダムな番号ごとに数え、7日で消します（だれの PC かはわかりません）
 - **入力した内容の行き先**: 質問は、答えを作るために Anthropic（米国）のサーバーに送られます。アプリの入力欄には「個人情報を入力しないでください」と出します
+
+### 改善要望（/feedback）
+
+アプリから届いた改善要望を保存し、GitHub Issue にします。チャットのオン・オフ（`chat:off`）に関係なく受け付けます。
+
+- **リクエスト**: `POST /feedback`。ヘッダーは `Authorization: Bearer <APP_TOKEN>`、`X-Client-Id`、`Content-Type: application/json`。本文は `{ "category": "bug" | "improvement" | "other", "message": "…", "screen"?: "…", "appVersion"?: "…" }`
+- **文字数**: `message` は前後の空白を除いて 1〜2000 文字、`screen` は 100 文字まで、`appVersion` は 40 文字まで。外れると 400
+- **応答**: 200 `{ "received": true }`（D1 に保存できたら成功。Issue が作れなくても 200）、400 `invalid_request`、401 `unauthorized`、429 `feedback_limit`（同じ PC から1日 10 件まで。日本時間で区切る）、500 `internal_error`
+- **保存するもの**: 種類・本文・画面・バージョン・ランダムな番号（`client_id`）・受付日時。質問と違い、要望は D1 に残ります（自動では消しません）
+- **Issue**: `GITHUB_REPO`（`wrangler.toml` の `[vars]`）に、タイトル `[要望] 本文の先頭30文字`、ラベル `feedback` で作ります。`claude` ラベルは付けません（読んで判断してから、人が付けます）。シークレット `GITHUB_TOKEN`（`npx wrangler secret put GITHUB_TOKEN`。fine-grained PAT の Issues: Read and write だけ）がないときは、保存だけします
+- **再送**: Issue を作れなかった要望は、毎日の定期実行で再送します（`issue_number IS NULL` のものを最大5回まで）
+- **ログ**: 要望の本文は出しません。id・件数・状態コードだけです。Issue の作成が続けて失敗したときは、`npx wrangler tail` で `[Feedback]` の行を見ます
 
 ---
 
@@ -218,6 +231,7 @@ npx wrangler tail
 | 429 `client_limit` | その PC の1日の上限。必要なら `npm run chat:limits` で上げる |
 | 429 `total_limit` | 全体の1日の上限。必要なら `npm run chat:limits` で上げる |
 | 502 `chat_failed` | Claude API から答えを受け取れなかった。ログの `Claude API error: <番号>` を見る。401 はキーの誤り、400 で `credit balance` は残高不足 |
+| 429 `feedback_limit` | その PC の改善要望が1日 10 件に達した（`/feedback`）。日本時間の 0 時に戻る |
 | 503 `disabled` | チャットがオフ（`npm run chat:status`） |
 | 500 `server_configuration` | Worker に `ANTHROPIC_API_KEY`・`APP_TOKEN`・D1 のどれかがない |
 

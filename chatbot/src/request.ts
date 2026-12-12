@@ -84,3 +84,99 @@ export function parseLimit(value: string | undefined, fallback: number): number 
 export function todayJst(now: number = Date.now()): string {
   return new Date(now + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
+
+// ---- 改善要望（POST /feedback） ----
+
+export const FEEDBACK_CATEGORIES = ['bug', 'improvement', 'other'] as const;
+export type FeedbackCategory = (typeof FEEDBACK_CATEGORIES)[number];
+export const MAX_FEEDBACK_LENGTH = 2000;
+export const MAX_FEEDBACK_SCREEN_LENGTH = 100;
+export const MAX_FEEDBACK_VERSION_LENGTH = 40;
+// 同じ PC から1日（日本時間）に受け付ける件数
+export const FEEDBACK_LIMIT_PER_DAY = 10;
+
+export interface Feedback {
+  category: FeedbackCategory;
+  message: string;
+  screen: string | null;
+  appVersion: string | null;
+}
+
+// screen / appVersion: なし・null・空は null、文字列は前後の空白を除いて長さを確かめる。不正なら undefined
+function parseOptionalText(value: unknown, maxLength: number): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length > maxLength) return undefined;
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** 改善要望のリクエスト本文を確かめる。不正なら null */
+export function parseFeedback(body: unknown): Feedback | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const { category, message, screen, appVersion } = body as Record<string, unknown>;
+  if (typeof category !== 'string' || !(FEEDBACK_CATEGORIES as readonly string[]).includes(category)) return null;
+  if (typeof message !== 'string') return null;
+  const trimmed = message.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_FEEDBACK_LENGTH) return null;
+  const parsedScreen = parseOptionalText(screen, MAX_FEEDBACK_SCREEN_LENGTH);
+  const parsedVersion = parseOptionalText(appVersion, MAX_FEEDBACK_VERSION_LENGTH);
+  if (parsedScreen === undefined || parsedVersion === undefined) return null;
+  return { category: category as FeedbackCategory, message: trimmed, screen: parsedScreen, appVersion: parsedVersion };
+}
+
+const CATEGORY_LABELS: Record<FeedbackCategory, string> = {
+  bug: '不具合',
+  improvement: '改善の提案',
+  other: 'その他',
+};
+
+export function feedbackCategoryLabel(category: string): string {
+  return CATEGORY_LABELS[category as FeedbackCategory] ?? category;
+}
+
+/** Issue のタイトル: `[要望] ` + 本文の先頭30文字程度（改行は空白にする） */
+export function feedbackIssueTitle(message: string): string {
+  const flat = Array.from(message.replace(/\s+/g, ' ').trim());
+  const head = flat.slice(0, 30).join('');
+  return `[要望] ${head}${flat.length > 30 ? '…' : ''}`;
+}
+
+export interface FeedbackRecord {
+  id: number;
+  client_id: string;
+  category: string;
+  message: string;
+  screen: string | null;
+  app_version: string | null;
+  created_at: number; // ミリ秒
+}
+
+/** 日本時間の日時（YYYY-MM-DD HH:mm） */
+export function formatJst(ms: number): string {
+  return new Date(ms + 9 * 60 * 60 * 1000).toISOString().slice(0, 16).replace('T', ' ');
+}
+
+// 本文は引用ブロックに入れる（Markdown が崩れたり、@ で通知が飛んだりしないようにする）
+function quote(text: string): string {
+  return text
+    .replace(/@/g, '@​')
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join('\n');
+}
+
+/** Issue の本文 */
+export function feedbackIssueBody(record: FeedbackRecord): string {
+  return [
+    `- 種類: ${feedbackCategoryLabel(record.category)}`,
+    `- 画面: ${record.screen ?? '（なし）'}`,
+    `- バージョン: ${record.app_version ?? '（なし）'}`,
+    `- クライアントID: ${record.client_id.slice(0, 8)}`,
+    `- 受付日時: ${formatJst(record.created_at)}（日本時間）`,
+    '',
+    '### 内容',
+    '',
+    quote(record.message),
+  ].join('\n');
+}
