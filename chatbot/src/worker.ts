@@ -6,7 +6,8 @@
  * エンドポイント:
  * - GET /chat/status - チャットがオンかを返す（アプリはオフなら入力欄を出さない）
  * - POST /chat - 会話の履歴を受け取り、答えと、読んだ章へのリンクを返す
- * - 定期実行（wrangler.toml の [triggers]）: 古い回数の記録を消す
+ * - POST /feedback - 改善要望を D1 に保存し、GitHub Issue を作る（チャットのオン・オフに関係なく受け付ける）
+ * - 定期実行（wrangler.toml の [triggers]）: 古い回数の記録を消す。Issue を作れなかった要望を再送する
  *
  * 利用者の確認:
  * - Authorization: Bearer <アプリ用トークン>（シークレット APP_TOKEN と同じ値。全 PC 共通）
@@ -22,13 +23,17 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { ClaudeReply, runChat } from './chat-core';
 import { devPageHtml, isDevPageRequest } from './dev-page';
+import { createIssueById, retryPendingIssues, saveFeedback } from './feedback';
 import { chapterUrl, findChapter } from './manual';
-import { parseBearerToken, parseClientId, parseLimit, parseMessages, safeEqual, todayJst } from './request';
+import { parseBearerToken, parseClientId, parseFeedback, parseLimit, parseMessages, safeEqual, todayJst } from './request';
 
 interface Env {
   ANTHROPIC_API_KEY: string;
   APP_TOKEN: string;
   DB: D1Database;
+  // 改善要望の Issue を作るリポジトリ（owner/name）とトークン（シークレット。未設定なら保存だけ）
+  GITHUB_REPO?: string;
+  GITHUB_TOKEN?: string;
   CHAT_MODEL?: string;
   // マニュアルの公開サイト（答えの下に出すリンクの元）
   MANUAL_URL?: string;
@@ -182,8 +187,33 @@ async function handleChat(request: Request, env: Env, clientId: string, settings
   return jsonResponse({ reply: result.reply, sources, usage }, 200);
 }
 
+async function handleFeedback(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const clientId = parseClientId(request.headers.get('X-Client-Id'));
+  if (clientId === null) {
+    return jsonResponse({ error: 'invalid_request' }, 400);
+  }
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: 'invalid_request' }, 400);
+  }
+  const feedback = parseFeedback(body);
+  if (!feedback) {
+    return jsonResponse({ error: 'invalid_request' }, 400);
+  }
+  const id = await saveFeedback(env.DB, clientId, feedback);
+  if (id === null) {
+    return jsonResponse({ error: 'feedback_limit' }, 429);
+  }
+  // Issue の作成は応答のあとに行う（失敗しても受け付けたことは変わらない。失敗分は cron が再送する）
+  ctx.waitUntil(createIssueById(env, id));
+  console.log(`[Feedback] Received: id=${id}`);
+  return jsonResponse({ received: true }, 200);
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/$/, '');
 
@@ -206,6 +236,10 @@ export default {
     }
 
     try {
+      // 改善要望は、チャットがオフでも受け付ける
+      if (path === '/feedback' && request.method === 'POST') {
+        return await handleFeedback(request, env, ctx);
+      }
       const settings = await getChatSettings(env.DB);
       if (path === '/chat/status' && request.method === 'GET') {
         return jsonResponse({ enabled: settings.enabled }, 200);
@@ -236,5 +270,6 @@ export default {
       env.DB.prepare('DELETE FROM chat_usage_total WHERE date_jst < ?1').bind(cutoff),
     ]);
     console.log(`[Chat] Cleaned up usage older than ${cutoff}`);
+    await retryPendingIssues(env);
   },
 };
